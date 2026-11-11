@@ -1,11 +1,8 @@
-streamlit
-crewai[tools]>=0.51.0
-crewai[litellm]>=0.51.0
-chromadb>=1.5.0
-pydantic-settings
-streamlit-geolocation
-streamlit-folium
-folium
+streamlit==1.67.0
+crewai==1.15.39
+litellm==1.105.3
 requests
 pandas
-litellm
+folium==0.20.0
+streamlit-folium==0.27.4
+streamlit-geolocation==0.0.10

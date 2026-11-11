@@ -1,6 +1,8 @@
-crewai==0.100.1
-litellm
+streamlit==1.67.0
+crewai==1.15.39
+litellm==1.105.3
 requests
-streamlit
-streamlit-js-eval
-streamlit-geolocation
+pandas
+folium==0.20.0
+streamlit-folium==0.27.4
+streamlit-geolocation==0.0.10

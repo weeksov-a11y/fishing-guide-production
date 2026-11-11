@@ -3,7 +3,11 @@ from crewai.project import CrewBase, agent, crew, task
 import os
 import streamlit as st
 
-groq_key = st.secrets["GROQ_API_KEY"] if "GROQ_API_KEY" in st.secrets else os.environ.get("GROQ_API_KEY", "")
+try:
+    groq_key = st.secrets.get("GROQ_API_KEY", "") or os.environ.get("GROQ_API_KEY", "")
+except Exception:
+    # Current Streamlit raises SecretNotFoundError when no secrets exist at all.
+    groq_key = os.environ.get("GROQ_API_KEY", "")
 os.environ["GROQ_API_KEY"] = groq_key
 
 os.environ["LITELLM_DROP_PARAMS"] = "True"

@@ -25,7 +25,12 @@ from streamlit_geolocation import streamlit_geolocation
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 # 🔑 Load the Groq Key from Secrets Vault
-groq_key_fallback = st.secrets["GROQ_API_KEY"] if "GROQ_API_KEY" in st.secrets else os.environ.get("GROQ_API_KEY", "")
+try:
+    groq_key_fallback = st.secrets.get("GROQ_API_KEY", "") or os.environ.get("GROQ_API_KEY", "")
+except Exception:
+    # Current Streamlit raises SecretNotFoundError when no secrets exist at all;
+    # the app must still load and fall back to the environment variable.
+    groq_key_fallback = os.environ.get("GROQ_API_KEY", "")
 
 os.environ["GROQ_API_KEY"] = groq_key_fallback
 os.environ["LITELLM_DROP_PARAMS"] = "True"
