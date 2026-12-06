@@ -677,12 +677,13 @@ if lat and lon:
 
             # USGS National Map layers: free, no key, public domain.
             # NOTE: ArcGIS REST endpoints use {z}/{y}/{x} order - do not 'fix'.
+            # USGS retired USGSImageryTopo 2026-11-16 (now 404s); ImageryOnly is the live replacement.
             m = folium.Map(
                 location=st.session_state.map_view["center"], 
                 zoom_start=st.session_state.map_view["zoom"],
-                tiles="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryTopo/MapServer/tile/{z}/{y}/{x}",
+                tiles="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
                 attr="USGS The National Map",
-                name="USGS Imagery + Topo"
+                name="USGS Imagery"
             )
 
             folium.TileLayer(

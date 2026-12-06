@@ -7,8 +7,12 @@ import streamlit as st
 sys.path.append(os.path.join(os.path.dirname(__file__), ".."))
 
 # 🛠️ Securely fetch the key from Streamlit's private backend cloud settings
-if "GROQ_API_KEY" in st.secrets:
-    os.environ["GROQ_API_KEY"] = st.secrets["GROQ_API_KEY"]
+try:
+    if "GROQ_API_KEY" in st.secrets:
+        os.environ["GROQ_API_KEY"] = st.secrets["GROQ_API_KEY"]
+except Exception:
+    # No secrets file: current Streamlit raises instead of returning empty.
+    pass
 
 os.environ["LITELLM_DROP_PARAMS"] = "True"
 os.environ["CREWAI_DISABLE_PROMPT_CACHING"] = "true"
