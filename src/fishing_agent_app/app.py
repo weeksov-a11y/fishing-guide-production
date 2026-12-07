@@ -7,6 +7,7 @@ import re
 import time
 import math
 import sqlite3
+import uuid
 import pandas as pd
 import folium
 from streamlit_folium import st_folium
@@ -174,13 +175,63 @@ def init_db():
             weight REAL,
             latitude REAL,
             longitude REAL,
-            substrate TEXT
+            substrate TEXT,
+            user_id TEXT
         )
     """)
+    # Migration for databases created before per-user logs: add the column.
+    # Rows logged before this change have user_id NULL and are shown to
+    # nobody -- pre-launch catches must not leak into a stranger's log.
+    cols = [row[1] for row in cursor.execute("PRAGMA table_info(catch_log)")]
+    if "user_id" not in cols:
+        cursor.execute("ALTER TABLE catch_log ADD COLUMN user_id TEXT")
     conn.commit()
     conn.close()
 
 init_db()
+
+def get_user_id():
+    # Per-user catch log without accounts: each visitor gets a private
+    # random code carried in the page URL (?uid=...). Bookmarking the page
+    # keeps the same log on that device; the code is the key, so the link
+    # should not be shared. Nothing about the person is collected.
+    if st.session_state.get("user_id"):
+        return st.session_state.user_id
+    uid = ""
+    try:
+        uid = st.query_params.get("uid", "") or ""
+    except Exception:
+        uid = ""
+    if not uid:
+        uid = uuid.uuid4().hex
+        try:
+            st.query_params["uid"] = uid
+        except Exception:
+            pass
+    st.session_state.user_id = uid
+    return uid
+
+USER_ID = get_user_id()
+
+def fetch_user_catches(user_id):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        return pd.read_sql_query(
+            "SELECT * FROM catch_log WHERE user_id = ?", conn, params=(user_id,)
+        )
+    finally:
+        conn.close()
+
+def insert_catch(user_id, timestamp, lake_name, species, weight, latitude, longitude, notes):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        conn.execute("""
+            INSERT INTO catch_log (timestamp, lake_name, species, weight, latitude, longitude, substrate, user_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (timestamp, lake_name, species, weight, latitude, longitude, notes, user_id))
+        conn.commit()
+    finally:
+        conn.close()
 
 if "scouted_lakes_options" not in st.session_state:
     st.session_state.scouted_lakes_options = []
@@ -667,6 +718,7 @@ if lat and lon:
         with tab_maps:
             st.markdown(f"### 🛰️ Interactive Structural Grid: {active_water_body}")
             st.caption("💡 **Tip:** Tap anywhere on the map below to capture the spot and log a new catch!")
+            st.caption("🔒 **Your catch log is private to you.** It is keyed to a personal code in this page's address bar -- bookmark the page to keep your log on this device, and don't share the link.")
             
             if "map_view" not in st.session_state or st.session_state.get("last_water_body") != active_water_body:
                 st.session_state.map_view = {"center": [lat, lon], "zoom": 14}
@@ -718,9 +770,7 @@ if lat and lon:
             ).add_to(m)
 
             try:
-                conn = sqlite3.connect(DB_FILE)
-                saved_catches = pd.read_sql_query("SELECT * FROM catch_log", conn)
-                conn.close()
+                saved_catches = fetch_user_catches(USER_ID)
                 for _, row in saved_catches.iterrows():
                     notes_display = f"<br>📝 <i>{row['substrate']}</i>" if 'substrate' in row and row['substrate'] else ""
                     folium.Marker(
@@ -771,14 +821,7 @@ if lat and lon:
                     
                     if submit_catch:
                         formatted_dt = f"{log_date.strftime('%Y-%m-%d')} {log_time.strftime('%I:%M %p')}"
-                        conn = sqlite3.connect(DB_FILE)
-                        cursor = conn.cursor()
-                        cursor.execute("""
-                            INSERT INTO catch_log (timestamp, lake_name, species, weight, latitude, longitude, substrate)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """, (formatted_dt, active_water_body, log_species, log_weight, clicked_lat, clicked_lon, log_notes))
-                        conn.commit()
-                        conn.close()
+                        insert_catch(USER_ID, formatted_dt, active_water_body, log_species, log_weight, clicked_lat, clicked_lon, log_notes)
                         st.toast("🎉 Catch logged to local SQLite database! Refreshing map pins...", icon="🎣")
                         st.rerun()
 
@@ -793,9 +836,8 @@ if lat and lon:
 
             with b_col2:
                 try:
-                    conn = sqlite3.connect(DB_FILE)
-                    export_df = pd.read_sql_query("SELECT * FROM catch_log", conn)
-                    conn.close()
+                    export_df = fetch_user_catches(USER_ID)
+                    export_df = export_df.drop(columns=["id", "user_id"], errors="ignore")
                     if not export_df.empty:
                         csv_data = export_df.to_csv(index=False).encode('utf-8')
                         st.download_button(
