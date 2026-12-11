@@ -185,6 +185,35 @@ def init_db():
     cols = [row[1] for row in cursor.execute("PRAGMA table_info(catch_log)")]
     if "user_id" not in cols:
         cursor.execute("ALTER TABLE catch_log ADD COLUMN user_id TEXT")
+    # Quota guard + shared caches (ad-funded launch: protect the shared
+    # Groq free tier so one heavy user cannot drain it for everyone).
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS usage_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT,
+            day TEXT,
+            kind TEXT,
+            est_tokens INTEGER,
+            via_bonus INTEGER DEFAULT 0
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS bonus_grants (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id TEXT,
+            kind TEXT,
+            credits INTEGER,
+            ts TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS shared_cache (
+            cache_key TEXT PRIMARY KEY,
+            kind TEXT,
+            payload TEXT,
+            created_at REAL
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -229,6 +258,137 @@ def insert_catch(user_id, timestamp, lake_name, species, weight, latitude, longi
             INSERT INTO catch_log (timestamp, lake_name, species, weight, latitude, longitude, substrate, user_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """, (timestamp, lake_name, species, weight, latitude, longitude, notes, user_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+# =====================================================================
+# 🛡️ QUOTA GUARD (ad-funded launch)
+# The Groq free tier is shared by every public user (~200k tokens/day).
+# Per-user daily allowances + a global daily token budget keep one heavy
+# user from draining it. Repeat locations are served from a shared cache
+# and never charged. Rewarded ads in the Android app will grant bonus
+# credits via grant_bonus_credits(); until then the daily allowance is it.
+# Limits are env-overridable so they can be raised when ad revenue funds
+# the paid tier, without a code change.
+# =====================================================================
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, "") or default)
+    except (TypeError, ValueError):
+        return default
+
+FREE_LIMITS = {
+    "strategy": _env_int("FISHING_FREE_STRATEGIES_PER_DAY", 3),
+    "scout": _env_int("FISHING_FREE_SCOUTS_PER_DAY", 5),
+}
+EST_TOKENS = {"strategy": 6500, "scout": 450}
+GLOBAL_DAILY_TOKEN_BUDGET = _env_int("FISHING_GLOBAL_DAILY_TOKEN_BUDGET", 180000)
+STRATEGY_CACHE_TTL = _env_int("FISHING_STRATEGY_CACHE_TTL_SECONDS", 3 * 3600)
+SCOUT_CACHE_TTL = _env_int("FISHING_SCOUT_CACHE_TTL_SECONDS", 7 * 24 * 3600)
+QUOTA_EXEMPT_UIDS = {u.strip() for u in os.environ.get("FISHING_QUOTA_EXEMPT_UIDS", "").split(",") if u.strip()}
+
+def _today():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+def _usage_count(user_id, kind, day=None):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM usage_events WHERE user_id = ? AND kind = ? AND day = ?",
+            (user_id, kind, day or _today()),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+def _global_tokens_today(day=None):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(est_tokens), 0) FROM usage_events WHERE day = ?",
+            (day or _today(),),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+def bonus_balance(user_id, kind):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        granted = conn.execute(
+            "SELECT COALESCE(SUM(credits), 0) FROM bonus_grants WHERE user_id = ? AND kind = ?",
+            (user_id, kind),
+        ).fetchone()[0]
+        spent = conn.execute(
+            "SELECT COUNT(*) FROM usage_events WHERE user_id = ? AND kind = ? AND via_bonus = 1",
+            (user_id, kind),
+        ).fetchone()[0]
+        return max(0, int(granted) - int(spent))
+    finally:
+        conn.close()
+
+def grant_bonus_credits(user_id, kind, credits=1):
+    # Called by the Android shell after a rewarded ad completes.
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        conn.execute(
+            "INSERT INTO bonus_grants (user_id, kind, credits, ts) VALUES (?, ?, ?, ?)",
+            (user_id, kind, int(credits), datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+def quota_check(user_id, kind):
+    """Return (allowed, remaining_free, reason). reason: '', 'user', 'global'."""
+    if user_id in QUOTA_EXEMPT_UIDS:
+        return True, FREE_LIMITS.get(kind, 0), ""
+    used = _usage_count(user_id, kind)
+    remaining = max(0, FREE_LIMITS.get(kind, 0) - used)
+    if _global_tokens_today() + EST_TOKENS.get(kind, 0) > GLOBAL_DAILY_TOKEN_BUDGET:
+        return False, remaining, "global"
+    if remaining > 0:
+        return True, remaining, ""
+    if bonus_balance(user_id, kind) > 0:
+        return True, 0, ""
+    return False, 0, "user"
+
+def record_usage(user_id, kind):
+    # Charge one use. Uses beyond the free allowance consume a bonus credit.
+    if user_id in QUOTA_EXEMPT_UIDS:
+        return
+    via_bonus = 1 if _usage_count(user_id, kind) >= FREE_LIMITS.get(kind, 0) else 0
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        conn.execute(
+            "INSERT INTO usage_events (user_id, day, kind, est_tokens, via_bonus) VALUES (?, ?, ?, ?, ?)",
+            (user_id, _today(), kind, EST_TOKENS.get(kind, 0), via_bonus),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+def shared_cache_get(cache_key, ttl_seconds):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        row = conn.execute(
+            "SELECT payload, created_at FROM shared_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+        if row and (time.time() - float(row[1])) <= ttl_seconds:
+            return row[0]
+        return None
+    finally:
+        conn.close()
+
+def shared_cache_put(cache_key, kind, payload):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO shared_cache (cache_key, kind, payload, created_at) VALUES (?, ?, ?, ?)",
+            (cache_key, kind, payload, time.time()),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -415,76 +575,79 @@ if st.button("🔍 Scout Top 5 Saltwater Access Points" if _is_saltwater else "�
     target_species = target_fish if target_fish else "Gamefish"
     spot_kinds = "public saltwater fishing access points (fishing piers, jetties, marine parks, boat launches, or shoreline access)" if _is_saltwater else "public fishing spots (lakes, rivers, reservoirs, or access parks)"
 
-    with st.spinner(f"🤖 Scanning regional {'saltwater access points' if _is_saltwater else 'water bodies'} near {search_anchor}..."):
-        prompt = f"List exactly 5 real, specific, named {spot_kinds} within 50 miles of {search_anchor} for catching {target_species}. Output ONLY the 5 names, one per line. No introduction, no numbers, no bullet points, no extra text."
-        
-        try:
-            api_url = "https://api.groq.com/openai/v1/chat/completions"
-            headers = {
-                "Authorization": f"Bearer {groq_key_fallback}",
-                "Content-Type": "application/json"
-            }
-            payload = {
-                "model": "openai/gpt-oss-20b",
-                "messages": [
-                    {"role": "system", "content": "You are a raw data generator. Output plain text lists only."},
-                    {"role": "user", "content": prompt}
-                ],
-                "temperature": 0.2,
-                "max_tokens": 150
-            }
-            
-            response = None
-            for _attempt in range(3):
-                response = requests.post(api_url, headers=headers, json=payload, timeout=15)
-                if response.status_code != 429:
-                    break
-                time.sleep(2 ** _attempt * 2)  # 2s, 4s, 8s backoff on rate limits
-            
-            cleaned_list = []
-            if response.status_code == 200:
-                raw_text = response.json()['choices'][0]['message']['content'].strip()
-                
-                # Strip markdown code block wrappers
-                raw_text = re.sub(r'```[a-zA-Z]*\n?', '', raw_text)
-                raw_text = raw_text.replace('```', '')
-                
-                for line in raw_text.split("\n"):
-                    # Aggressively strip leading numbers, bullets, markdown symbols
-                    clean_line = re.sub(r'^[\d\*\-\•\.\#\_]+\s*', '', line).strip()
-                    clean_line = clean_line.replace('*', '').replace('_', '').strip()
-                    
-                    if clean_line and len(clean_line) > 2:
-                        lower_line = clean_line.lower()
-                        # Skip conversational filler sentences
-                        if not any(p in lower_line for p in ["here are", "sure", "following", "locations", "spots", "fishing spots", "radius"]):
-                            cleaned_list.append(clean_line)
-                            
-                # Fallback to any non-empty lines if strict filter caught everything
-                if not cleaned_list:
-                    cleaned_list = [re.sub(r'^[\d\*\-\•\.\#\_]+\s*', '', l).strip() for l in raw_text.split("\n") if l.strip()]
+    # Shared cache first: repeat locations cost no Groq tokens and are
+    # never charged against the user's daily allowance.
+    _scout_key = f"scout|{search_anchor.strip().lower()}|{target_species.strip().lower()}|{env_choice}"
+    _cached_scout = shared_cache_get(_scout_key, SCOUT_CACHE_TTL)
+    _scout_allowed, _scout_left, _scout_reason = quota_check(USER_ID, "scout")
 
-            # Guaranteed fallback list so it never fails to populate your dropdown
+    cleaned_list = []
+    if _cached_scout:
+        cleaned_list = [ln for ln in _cached_scout.split("\n") if ln.strip()]
+    elif not _scout_allowed:
+        # Graceful degradation: offline spots instead of an error.
+        if _scout_reason == "global":
+            st.warning("⏳ Today's free AI budget is used up. Showing offline backup spots — AI scouting resets tomorrow.")
+        else:
+            st.warning(f"⏳ You've used today's {FREE_LIMITS['scout']} free AI scouts. Showing offline backup spots — your allowance resets tomorrow, and the Android app will let you watch a short ad for more.")
+        cleaned_list = get_offline_spots(detected_state, env_choice)
+    else:
+        with st.spinner(f"🤖 Scanning regional {'saltwater access points' if _is_saltwater else 'water bodies'} near {search_anchor}..."):
+            prompt = f"List exactly 5 real, specific, named {spot_kinds} within 50 miles of {search_anchor} for catching {target_species}. Output ONLY the 5 names, one per line. No introduction, no numbers, no bullet points, no extra text."
+            try:
+                api_url = "https://api.groq.com/openai/v1/chat/completions"
+                headers = {
+                    "Authorization": f"Bearer {groq_key_fallback}",
+                    "Content-Type": "application/json"
+                }
+                payload = {
+                    "model": "openai/gpt-oss-20b",
+                    "messages": [
+                        {"role": "system", "content": "You are a raw data generator. Output plain text lists only."},
+                        {"role": "user", "content": prompt}
+                    ],
+                    "temperature": 0.2,
+                    "max_tokens": 150
+                }
+                response = None
+                for _attempt in range(3):
+                    response = requests.post(api_url, headers=headers, json=payload, timeout=15)
+                    if response.status_code != 429:
+                        break
+                    time.sleep(2 ** _attempt * 2)  # 2s, 4s, 8s backoff on rate limits
+                if response is not None:
+                    record_usage(USER_ID, "scout")
+                if response is not None and response.status_code == 200:
+                    raw_text = response.json()['choices'][0]['message']['content'].strip()
+                    raw_text = re.sub(r'```[a-zA-Z]*\n?', '', raw_text)
+                    raw_text = raw_text.replace('```', '')
+                    for line in raw_text.split("\n"):
+                        clean_line = re.sub(r'^[\d\*\-\•\.\#\_]+\s*', '', line).strip()
+                        clean_line = clean_line.replace('*', '').replace('_', '').strip()
+                        if clean_line and len(clean_line) > 2:
+                            lower_line = clean_line.lower()
+                            if not any(p in lower_line for p in ["here are", "sure", "following", "locations", "spots", "fishing spots", "radius"]):
+                                cleaned_list.append(clean_line)
+                    if not cleaned_list:
+                        cleaned_list = [re.sub(r'^[\d\*\-\•\.\#\_]+\s*', '', l).strip() for l in raw_text.split("\n") if l.strip()]
+                    if cleaned_list:
+                        shared_cache_put(_scout_key, "scout", "\n".join(cleaned_list[:5]))
+            except Exception:
+                cleaned_list = []
             if not cleaned_list:
                 cleaned_list = get_offline_spots(detected_state, env_choice)
 
-            # Drop anything that does not actually resolve near the anchor;
-            # the LLM's 'within 50 miles' is never validated otherwise.
-            nearby = []
-            for _name in cleaned_list[:5]:
-                if resolve_lake_location(_name, lat, lon, detected_state, quiet=True):
-                    nearby.append(_name)
-            if nearby and len(nearby) < len(cleaned_list[:5]):
-                st.warning(f"⚠️ Dropped {len(cleaned_list[:5]) - len(nearby)} scouted spot(s) that were not near your location.")
-                cleaned_list = nearby
+    # Drop anything that does not actually resolve near the anchor.
+    nearby = []
+    for _name in cleaned_list[:5]:
+        if resolve_lake_location(_name, lat, lon, detected_state, quiet=True):
+            nearby.append(_name)
+    if nearby and len(nearby) < len(cleaned_list[:5]):
+        st.warning(f"⚠️ Dropped {len(cleaned_list[:5]) - len(nearby)} scouted spot(s) that were not near your location.")
+        cleaned_list = nearby
 
-            st.session_state.scouted_lakes_options = cleaned_list[:5]
-            st.success("🎯 Scouted 5 regional target locations!")
-                
-        except Exception as e:
-            # Fallback on network exception so the app keeps moving
-            st.session_state.scouted_lakes_options = get_offline_spots(detected_state, env_choice)
-            st.success("🎯 Scouted 5 regional target locations (Offline Backup)!")
+    st.session_state.scouted_lakes_options = cleaned_list[:5]
+    st.success("🎯 Scouted 5 regional target locations!")
 
 if st.session_state.scouted_lakes_options:
     selected_suggested = st.selectbox(
@@ -545,6 +708,9 @@ if lat and lon:
     st.markdown("---")
     st.subheader("⚡ Step 5: Dashboard & Strategy Analysis")
     execute_crew = st.button("🚀 Generate Tactical Strategy Plan", type="primary", use_container_width=True)
+    _cap_allowed, _cap_left, _cap_reason = quota_check(USER_ID, "strategy")
+    _cap_bonus = bonus_balance(USER_ID, "strategy")
+    st.caption(f"🎣 Free AI strategies left today: {_cap_left} of {FREE_LIMITS['strategy']}" + (f" (+{_cap_bonus} bonus)" if _cap_bonus else "") + ". Repeat locations are served from cache and don't count.")
 
     try:
         weather = fetch_cached_weather(lat, lon)
@@ -659,27 +825,44 @@ if lat and lon:
                         'wind_speed': f"{current['wind_speed_10m']} mph",
                         'water_clarity': selected_clarity,
                     }
+                    # Shared cache first: a recent plan for the same inputs
+                    # costs no Groq tokens and is never charged.
+                    _strategy_key = "strategy|" + "|".join(str(_crew_inputs[k]).strip().lower() for k in sorted(_crew_inputs))
+                    _cached_plan = shared_cache_get(_strategy_key, STRATEGY_CACHE_TTL)
+                    _strat_allowed, _strat_left, _strat_reason = quota_check(USER_ID, "strategy")
                     _plan_text = None
                     _plan_error = None
-                    for _attempt in range(2):
-                        try:
-                            _plan_text = run_tactical_crew(**_crew_inputs)
-                            _plan_error = None
-                            break
-                        except Exception as _e:
-                            _plan_error = _e
-                            _msg = str(_e)
-                            _flat = _msg.lower().replace(" ", "").replace("_", "")
-                            _is_rl = "ratelimit" in _flat or "rate limit" in _msg.lower()
-                            if _is_rl and _attempt == 0:
-                                # One deliberate retry after the TPM window clears.
-                                # Retrying sooner just burns budget and guarantees another 429.
-                                _m = re.search(r"try again in ([\d.]+)s", _msg)
-                                _wait = min(max((float(_m.group(1)) + 10) if _m else 70, 70), 95)
-                                st.info(f"\u23f3 Groq free tier is at its token limit \u2014 waiting ~{int(_wait)}s for it to reset, then retrying once...")
-                                time.sleep(_wait)
-                                continue
-                            break
+                    if _cached_plan:
+                        _plan_text = _cached_plan
+                        st.caption("♻️ Served from the shared cache for this location — no AI budget used.")
+                    elif not _strat_allowed:
+                        if _strat_reason == "global":
+                            st.warning("⏳ Today's free AI budget is used up. AI strategies reset tomorrow — weather, maps, and your catch log still work.")
+                        else:
+                            st.warning(f"⏳ You've used today's {FREE_LIMITS['strategy']} free AI strategies. Your allowance resets tomorrow, and the Android app will let you watch a short ad for more. Weather, maps, and your catch log still work.")
+                    else:
+                        for _attempt in range(2):
+                            try:
+                                _plan_text = run_tactical_crew(**_crew_inputs)
+                                _plan_error = None
+                                break
+                            except Exception as _e:
+                                _plan_error = _e
+                                _msg = str(_e)
+                                _flat = _msg.lower().replace(" ", "").replace("_", "")
+                                _is_rl = "ratelimit" in _flat or "rate limit" in _msg.lower()
+                                if _is_rl and _attempt == 0:
+                                    # One deliberate retry after the TPM window clears.
+                                    # Retrying sooner just burns budget and guarantees another 429.
+                                    _m = re.search(r"try again in ([\d.]+)s", _msg)
+                                    _wait = min(max((float(_m.group(1)) + 10) if _m else 70, 70), 95)
+                                    st.info(f"\u23f3 Groq free tier is at its token limit \u2014 waiting ~{int(_wait)}s for it to reset, then retrying once...")
+                                    time.sleep(_wait)
+                                    continue
+                                break
+                        if _plan_text:
+                            record_usage(USER_ID, "strategy")
+                            shared_cache_put(_strategy_key, "strategy", _plan_text)
                     if _plan_text:
                         st.session_state.current_raw_output = _plan_text
                     elif _plan_error:
