@@ -678,7 +678,7 @@ if st.button("ğŸ” Scout Top 5 Saltwater Access Points" if _is_saltwater else "ğ
         _n = _n.strip()
         if len(_n) < 4:
             return False
-        if re.fullmatch(r"(?i)(lake|river|reservoir|pond|creek|bay|pier|park)\s*\d+", _n):
+        if re.fullmatch(r"(?i)(lake|river|reservoir|pond|creek|bay|park)\s*\d+", _n):
             return False
         if sum(ch.isalpha() for ch in _n) < 4:
             return False
