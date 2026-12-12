@@ -75,7 +75,11 @@ production_llm = LLM(
     model="groq/openai/gpt-oss-20b",
     api_key=groq_key_fallback,
     temperature=0.1,
-    max_tokens=1000
+    # gpt-oss is a reasoning model: its thinking counts against max_tokens.
+    # At 1000 it can spend the whole budget reasoning and return no content.
+    # Low reasoning effort + headroom keeps answers coming within free TPM.
+    max_tokens=3000,
+    reasoning_effort="low"
 )
 logo_path = os.path.join(os.path.dirname(__file__), "app_icon.png")
 st.set_page_config(page_title="Global Mobile Fishing Crew", page_icon=logo_path, layout="wide")
@@ -637,7 +641,8 @@ if st.button("üîç Scout Top 5 Saltwater Access Points" if _is_saltwater else "
                         {"role": "user", "content": prompt}
                     ],
                     "temperature": 0.2,
-                    "max_tokens": 150
+                    "max_tokens": 600,
+                    "reasoning_effort": "low"
                 }
                 response = None
                 for _attempt in range(3):
