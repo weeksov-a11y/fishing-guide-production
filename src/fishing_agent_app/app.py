@@ -32,6 +32,18 @@ litellm = _import_with_retry("litellm")
 # (litellm.exceptions). Force-load it and attach it explicitly.
 litellm.exceptions = _import_with_retry("litellm.exceptions")
 
+# CrewAI marks messages with a cache_breakpoint flag for prompt caching.
+# Groq rejects that property outright, and litellm does not strip it on
+# this path, so remove it right before the API call (same guard main.py
+# already had; the Streamlit entrypoint was missing it).
+_original_completion = litellm.completion
+def _clean_groq_completion(*args, **kwargs):
+    for _msg in kwargs.get("messages") or []:
+        if isinstance(_msg, dict):
+            _msg.pop("cache_breakpoint", None)
+    return _original_completion(*args, **kwargs)
+litellm.completion = _clean_groq_completion
+
 # Groq 429 handling: do NOT let litellm retry internally.
 # Free tier is 8k TPM; internal retries with short backoff just burn more budget and
 # guarantee the next attempt also 429s (retry death spiral). One clean attempt per call --
