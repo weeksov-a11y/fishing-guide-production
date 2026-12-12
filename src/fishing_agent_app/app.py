@@ -27,6 +27,10 @@ def _import_with_retry(_name, _attempts=6):
             time.sleep(1 + _i)
 
 litellm = _import_with_retry("litellm")
+# A deadlock-retried import can return a partially initialized litellm
+# missing lazily loaded submodules CrewAI reaches for at generation time
+# (litellm.exceptions). Force-load it and attach it explicitly.
+litellm.exceptions = _import_with_retry("litellm.exceptions")
 
 # Groq 429 handling: do NOT let litellm retry internally.
 # Free tier is 8k TPM; internal retries with short backoff just burn more budget and
