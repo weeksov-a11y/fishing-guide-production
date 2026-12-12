@@ -672,6 +672,21 @@ if st.button("ğŸ” Scout Top 5 Saltwater Access Points" if _is_saltwater else "ğ
             if not cleaned_list:
                 cleaned_list = get_offline_spots(detected_state, env_choice)
 
+    # Sanity-filter scout names: the model occasionally returns garbled
+    # fragments like "lake 2000" instead of a real place name.
+    def _looks_like_place(_n):
+        _n = _n.strip()
+        if len(_n) < 4:
+            return False
+        if re.fullmatch(r"(?i)(lake|river|reservoir|pond|creek|bay|pier|park)\s*\d+", _n):
+            return False
+        if sum(ch.isalpha() for ch in _n) < 4:
+            return False
+        return True
+    cleaned_list = [_n for _n in cleaned_list if _looks_like_place(_n)]
+    if not cleaned_list:
+        cleaned_list = get_offline_spots(detected_state, env_choice)
+
     # Drop anything that does not actually resolve near the anchor.
     nearby = []
     for _name in cleaned_list[:5]:
