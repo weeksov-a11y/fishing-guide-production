@@ -12,7 +12,21 @@ import pandas as pd
 import folium
 from streamlit_folium import st_folium
 from datetime import datetime, timedelta, timezone
-import litellm
+# Streamlit Cloud now runs Python 3.14, where concurrent first imports of
+# heavy packages (litellm, crewai) across session threads can raise
+# _DeadlockError from the import lock. It is transient: retry briefly and
+# the import completes once the other thread finishes.
+def _import_with_retry(_name, _attempts=6):
+    import importlib as _importlib
+    for _i in range(_attempts):
+        try:
+            return _importlib.import_module(_name)
+        except RuntimeError as _e:
+            if "deadlock" not in str(_e).lower() or _i == _attempts - 1:
+                raise
+            time.sleep(1 + _i)
+
+litellm = _import_with_retry("litellm")
 
 # Groq 429 handling: do NOT let litellm retry internally.
 # Free tier is 8k TPM; internal retries with short backoff just burn more budget and
@@ -37,8 +51,8 @@ os.environ["GROQ_API_KEY"] = groq_key_fallback
 os.environ["LITELLM_DROP_PARAMS"] = "True"
 os.environ["CREWAI_DISABLE_PROMPT_CACHING"] = "true"
 
-from crewai import LLM
-from fishing_agent_app.crew import FishingAgentApp
+LLM = _import_with_retry("crewai").LLM
+FishingAgentApp = _import_with_retry("fishing_agent_app.crew").FishingAgentApp
 
 # 🚀 Configured with Groq's active gpt-oss-20b model and token limits to prevent TPM rate limits
 production_llm = LLM(
