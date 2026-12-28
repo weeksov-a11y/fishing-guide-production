@@ -69,6 +69,10 @@ os.environ["CREWAI_DISABLE_PROMPT_CACHING"] = "true"
 
 LLM = _import_with_retry("crewai").LLM
 FishingAgentApp = _import_with_retry("fishing_agent_app.crew").FishingAgentApp
+try:
+    from fishing_agent_app.patterns import pattern_slice, REGIONAL, GAME_FISH_WORDS, match_species
+except Exception:
+    from patterns import pattern_slice, REGIONAL, GAME_FISH_WORDS, match_species
 
 # 🚀 Configured with Groq's active gpt-oss-20b model and token limits to prevent TPM rate limits
 production_llm = LLM(
@@ -186,11 +190,116 @@ def resolve_lake_location(query_body, anchor_lat, anchor_lon, state, quiet=False
 
 @st.cache_data(ttl=600)
 def fetch_cached_weather(lat, lon):
+    # Primary: Open-Meteo. Its free daily cap is per-IP and Streamlit
+    # Cloud shares egress IPs, so a 429 there must not blank the weather:
+    # fall back to MET Norway (free, no key) normalized to the same shape.
     try:
-        url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,cloud_cover,surface_pressure,wind_speed_10m&hourly=surface_pressure,precipitation,temperature_2m&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto"
-        return requests.get(url, timeout=5).json()
+        url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,cloud_cover,surface_pressure,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day&hourly=surface_pressure,precipitation,temperature_2m&daily=sunrise,sunset&past_days=3&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto"
+        _r = requests.get(url, timeout=6)
+        if _r.status_code == 200:
+            _d = _r.json()
+            if _d.get("current"):
+                _d["_source"] = "Open-Meteo"
+                return _d
+    except Exception:
+        pass
+    try:
+        _r = requests.get(
+            "https://api.met.no/weatherapi/locationforecast/2.0/compact",
+            params={"lat": round(float(lat), 4), "lon": round(float(lon), 4)},
+            headers={"User-Agent": "fishing-guide-production/1.0"},
+            timeout=8,
+        )
+        if _r.status_code != 200:
+            return None
+        _series = _r.json()["properties"]["timeseries"]
+        _now = datetime.now(timezone.utc)
+        _cur = min(_series, key=lambda e: abs(datetime.fromisoformat(e["time"].replace("Z", "+00:00")) - _now))
+        _det = _cur["data"]["instant"]["details"]
+        _hourly = {"time": [], "surface_pressure": [], "precipitation": [], "temperature_2m": []}
+        for _e in _series:
+            _d2 = _e["data"]["instant"]["details"]
+            _hourly["time"].append(_e["time"])
+            _hourly["surface_pressure"].append(_d2.get("air_pressure_at_sea_level"))
+            _hourly["temperature_2m"].append(_d2.get("air_temperature", 0) * 9 / 5 + 32)
+            _hourly["precipitation"].append((_e["data"].get("next_1_hours", {}).get("details", {}) or {}).get("precipitation_amount", 0.0))
+        return {
+            "_source": "MET Norway (Open-Meteo limit reached)",
+            "current": {
+                "time": _cur["time"],
+                "temperature_2m": _det.get("air_temperature", 0) * 9 / 5 + 32,
+                "cloud_cover": _det.get("cloud_area_fraction", 0),
+                "surface_pressure": _det.get("air_pressure_at_sea_level"),
+                "pressure_msl": _det.get("air_pressure_at_sea_level"),
+                "wind_speed_10m": _det.get("wind_speed", 0) * 2.23694,
+                "wind_direction_10m": _det.get("wind_from_direction"),
+                "wind_gusts_10m": (_det.get("wind_speed_of_gust") or _det.get("wind_speed", 0)) * 2.23694,
+                "is_day": 1 if 7 <= _now.hour <= 19 else 0,
+            },
+            "hourly": _hourly,
+            "daily": {},
+        }
     except Exception:
         return None
+
+def scout_real_water_bodies(lat, lon, saltwater=False, radius_m=60000):
+    """Real named water bodies near the anchor from OpenStreetMap.
+    The LLM used to invent these names (garbled 'lake 2000' etc.);
+    geography must come from geographic data, ranked by distance."""
+    if saltwater:
+        _q = f'''[out:json][timeout:25];(node["leisure"~"fishing|marina"]["name"](around:{radius_m},{lat},{lon});way["leisure"~"fishing|marina"]["name"](around:{radius_m},{lat},{lon});way["man_made"="pier"]["name"](around:{radius_m},{lat},{lon});way["natural"="bay"]["name"](around:{radius_m},{lat},{lon}););out center tags 200;'''
+    else:
+        _q = f'''[out:json][timeout:25];(way["natural"="water"]["name"](around:{radius_m},{lat},{lon});relation["natural"="water"]["name"](around:{radius_m},{lat},{lon});way["waterway"~"river|stream"]["name"](around:{radius_m},{lat},{lon}););out center tags 300;'''
+    for _ep in ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"):
+        try:
+            _r = requests.post(_ep, data={"data": _q}, timeout=30, headers={"User-Agent": "fishing-guide-production/1.0"})
+            if _r.status_code != 200:
+                continue
+            _seen, _out = set(), []
+            for _e in _r.json().get("elements", []):
+                _tags = _e.get("tags", {}) or {}
+                _name = (_tags.get("name") or "").strip()
+                _c = _e.get("center") or {"lat": _e.get("lat"), "lon": _e.get("lon")}
+                if not _name or _c.get("lat") is None:
+                    continue
+                _low = _name.lower()
+                if any(_b in _low for _b in ("holding pond", "retention", "detention", "wastewater", "sewage", "stormwater")):
+                    continue
+                if _low in _seen:
+                    continue
+                _seen.add(_low)
+                _dist = haversine_miles(lat, lon, float(_c["lat"]), float(_c["lon"]))
+                _kind = _tags.get("water") or _tags.get("waterway") or _tags.get("leisure") or _tags.get("natural") or "water"
+                _bonus = 0 if _kind in ("lake", "reservoir", "river") else 1.5 if _kind in ("pond", "stream") else 0.5
+                _out.append((_dist + _bonus, _dist, _name, _kind))
+            _out.sort()
+            if _out:
+                return [(n, round(d, 1), k) for _, d, n, k in _out[:8]]
+        except Exception:
+            continue
+    return []
+
+@st.cache_data(ttl=86400)
+def species_near(lat, lon, state=""):
+    """Likely game fish near coords from real occurrence records
+    (iNaturalist species counts, free/no key), regional fallback.
+    Presence in a specific lake is never claimed from area records."""
+    try:
+        _r = requests.get("https://api.inaturalist.org/v1/observations/species_counts",
+            params={"lat": lat, "lng": lon, "radius": 40, "taxon_id": 47178, "per_page": 60},
+            headers={"User-Agent": "fishing-guide-production/1.0"}, timeout=10)
+        if _r.status_code == 200:
+            _out = []
+            for _res in _r.json().get("results", []):
+                _name = ((_res.get("taxon") or {}).get("preferred_common_name") or "").strip()
+                if _name and any(w in _name.lower() for w in GAME_FISH_WORDS):
+                    _out.append((_name.title(), int(_res.get("count", 0))))
+            if _out:
+                return _out[:10], "iNaturalist occurrence records within ~25 mi (area records, not proof for one lake)"
+    except Exception:
+        pass
+    _reg = REGIONAL.get((state or "").strip().lower(), [])
+    return [(n.title(), 0) for n in _reg], "regional range fallback (occurrence lookup unavailable)"
 
 # =====================================================================
 # 🗄️ DATABASE SYSTEM (SQLite Permanent Local Storage)
@@ -615,89 +724,21 @@ if st.button("🔍 Scout Top 5 Saltwater Access Points" if _is_saltwater else "�
     _cached_scout = shared_cache_get(_scout_key, SCOUT_CACHE_TTL)
     _scout_allowed, _scout_left, _scout_reason = quota_check(USER_ID, "scout")
 
+    # Real geography first: named water bodies from OpenStreetMap,
+    # ranked by distance. No LLM-invented names, no Groq quota used.
     cleaned_list = []
-    if _cached_scout:
-        cleaned_list = [ln for ln in _cached_scout.split("\n") if ln.strip()]
-    elif not _scout_allowed:
-        # Graceful degradation: offline spots instead of an error.
-        if _scout_reason == "global":
-            st.warning("⏳ Today's free AI budget is used up. Showing offline backup spots — AI scouting resets tomorrow.")
-        else:
-            st.warning(f"⏳ You've used today's {FREE_LIMITS['scout']} free AI scouts. Showing offline backup spots — your allowance resets tomorrow, and the Android app will let you watch a short ad for more.")
-        cleaned_list = get_offline_spots(detected_state, env_choice)
+    with st.spinner(f"🗺️ Finding real {'saltwater access points' if _is_saltwater else 'lakes and rivers'} near {search_anchor}..."):
+        _real = scout_real_water_bodies(lat, lon, saltwater=_is_saltwater)
+    if _real:
+        st.session_state.scouted_details = {n: f"{d} mi · {k}" for n, d, k in _real}
+        cleaned_list = [n for n, d, k in _real[:5]]
+        st.caption("📍 Real places from OpenStreetMap, nearest first: " + " · ".join(f"{n} ({d} mi)" for n, d, k in _real[:5]))
     else:
-        with st.spinner(f"🤖 Scanning regional {'saltwater access points' if _is_saltwater else 'water bodies'} near {search_anchor}..."):
-            prompt = f"List exactly 5 real, specific, named {spot_kinds} within 50 miles of {search_anchor} for catching {target_species}. Output ONLY the 5 names, one per line. No introduction, no numbers, no bullet points, no extra text."
-            try:
-                api_url = "https://api.groq.com/openai/v1/chat/completions"
-                headers = {
-                    "Authorization": f"Bearer {groq_key_fallback}",
-                    "Content-Type": "application/json"
-                }
-                payload = {
-                    "model": "openai/gpt-oss-20b",
-                    "messages": [
-                        {"role": "system", "content": "You are a raw data generator. Output plain text lists only."},
-                        {"role": "user", "content": prompt}
-                    ],
-                    "temperature": 0.2,
-                    "max_tokens": 600,
-                    "reasoning_effort": "low"
-                }
-                response = None
-                for _attempt in range(3):
-                    response = requests.post(api_url, headers=headers, json=payload, timeout=15)
-                    if response.status_code != 429:
-                        break
-                    time.sleep(2 ** _attempt * 2)  # 2s, 4s, 8s backoff on rate limits
-                if response is not None:
-                    record_usage(USER_ID, "scout")
-                if response is not None and response.status_code == 200:
-                    raw_text = response.json()['choices'][0]['message']['content'].strip()
-                    raw_text = re.sub(r'```[a-zA-Z]*\n?', '', raw_text)
-                    raw_text = raw_text.replace('```', '')
-                    for line in raw_text.split("\n"):
-                        clean_line = re.sub(r'^[\d\*\-\•\.\#\_]+\s*', '', line).strip()
-                        clean_line = clean_line.replace('*', '').replace('_', '').strip()
-                        if clean_line and len(clean_line) > 2:
-                            lower_line = clean_line.lower()
-                            if not any(p in lower_line for p in ["here are", "sure", "following", "locations", "spots", "fishing spots", "radius"]):
-                                cleaned_list.append(clean_line)
-                    if not cleaned_list:
-                        cleaned_list = [re.sub(r'^[\d\*\-\•\.\#\_]+\s*', '', l).strip() for l in raw_text.split("\n") if l.strip()]
-                    if cleaned_list:
-                        shared_cache_put(_scout_key, "scout", "\n".join(cleaned_list[:5]))
-            except Exception:
-                cleaned_list = []
-            if not cleaned_list:
-                cleaned_list = get_offline_spots(detected_state, env_choice)
-
-    # Sanity-filter scout names: the model occasionally returns garbled
-    # fragments like "lake 2000" instead of a real place name.
-    def _looks_like_place(_n):
-        _n = _n.strip()
-        if len(_n) < 4:
-            return False
-        if re.fullmatch(r"(?i)(lake|river|reservoir|pond|creek|bay|park)\s*\d+", _n):
-            return False
-        if sum(ch.isalpha() for ch in _n) < 4:
-            return False
-        return True
-    cleaned_list = [_n for _n in cleaned_list if _looks_like_place(_n)]
-    if not cleaned_list:
+        st.warning("⚠️ Map data lookup did not return nearby water bodies — showing offline backup spots.")
         cleaned_list = get_offline_spots(detected_state, env_choice)
-
-    # Drop anything that does not actually resolve near the anchor.
-    nearby = []
-    for _name in cleaned_list[:5]:
-        if resolve_lake_location(_name, lat, lon, detected_state, quiet=True):
-            nearby.append(_name)
-    if nearby and len(nearby) < len(cleaned_list[:5]):
-        st.warning(f"⚠️ Dropped {len(cleaned_list[:5]) - len(nearby)} scouted spot(s) that were not near your location.")
-        cleaned_list = nearby
 
     st.session_state.scouted_lakes_options = cleaned_list[:5]
-    st.success("🎯 Scouted 5 regional target locations!")
+    st.success(f"🎯 Found {len(cleaned_list[:5])} real nearby locations!")
 
 if st.session_state.scouted_lakes_options:
     selected_suggested = st.selectbox(
@@ -767,15 +808,39 @@ if lat and lon:
         if not weather or 'current' not in weather:
             current = {'temperature_2m': 68.0, 'cloud_cover': 40, 'surface_pressure': 1013.25, 'wind_speed_10m': 6.0}
             trend, cloud_word, clarity_estimate = "Stable", "Partially Cloudy", "Clear Water Visibility"
-            estimated_water_temp, current_air_temp = 64.0, 68.0
+            estimated_water_temp, current_air_temp = 64.0, 68.0
+            diff = 0.0
+            recent_rain = 0.0
         else:
             current = weather['current']
-            diff = current['surface_pressure'] - weather['hourly']['surface_pressure'][-3]
-            trend = "Rising rapidly" if diff > 0.05 else "Rising slowly" if diff > 0.01 else "Falling rapidly" if diff < -0.05 else "Falling slowly" if diff < -0.01 else "Stable"
+            # Hourly arrays span past+future; anchor every window to NOW.
+            # (Old code compared pressure to the end of the forecast and
+            # summed future rain -- the barometer trend was fiction.)
+            _htimes = weather.get('hourly', {}).get('time', [])
+            _now_i = len(_htimes) - 1
+            try:
+                _now_dt = datetime.now(timezone.utc)
+                _parsed = []
+                for _t in _htimes:
+                    _dt = datetime.fromisoformat(str(_t).replace("Z", "+00:00"))
+                    if _dt.tzinfo is None:
+                        _dt = _dt.replace(tzinfo=timezone.utc)
+                    _parsed.append(_dt)
+                if _parsed:
+                    _now_i = min(range(len(_parsed)), key=lambda i: abs((_parsed[i] - _now_dt).total_seconds()))
+            except Exception:
+                pass
+            _press = weather.get('hourly', {}).get('surface_pressure', [])
+            _p_now = current.get('surface_pressure') or (_press[_now_i] if _press else 1013.25)
+            _p_3h = _press[max(0, _now_i - 3)] if _press else _p_now
+            diff = (_p_now or 1013.25) - (_p_3h or _p_now or 1013.25)
+            trend = "Rising rapidly" if diff > 1.5 else "Rising slowly" if diff > 0.4 else "Falling rapidly" if diff < -1.5 else "Falling slowly" if diff < -0.4 else "Stable"
             cloud_word = "Clear/Sunny" if current['cloud_cover'] < 20 else "Partially Cloudy" if current['cloud_cover'] < 60 else "Overcast"
-            recent_rain = sum(weather['hourly'].get('precipitation', [0.0])[-12:])
+            _precip = weather.get('hourly', {}).get('precipitation', [])
+            recent_rain = sum(v or 0 for v in _precip[max(0, _now_i - 11):_now_i + 1]) / 25.4
             clarity_estimate = water_clarity if water_clarity and water_clarity != "🤖 Let AI Agents Decide" else ("Stained / Muddy Runoff" if (recent_rain > 0.50 or current['wind_speed_10m'] > 15) else "Slightly Stained / Milky" if recent_rain > 0.15 else "Clear Water Visibility")
-            estimated_water_temp = (0.7 * (sum(weather['hourly']['temperature_2m'][:72]) / 72)) + (0.3 * current['temperature_2m'])
+            _temps = [v for v in weather.get('hourly', {}).get('temperature_2m', [])[max(0, _now_i - 71):_now_i + 1] if v is not None]
+            estimated_water_temp = (0.7 * (sum(_temps) / len(_temps)) + 0.3 * current['temperature_2m']) if _temps else current['temperature_2m']
             current_air_temp = current['temperature_2m']
 
         agency_name = "TPWD" if detected_state == "Texas" else "ODFW" if detected_state == "Oregon" else "PFBC" if detected_state == "Pennsylvania" else "WDFW" if detected_state == "Washington" else f"{detected_state} Wildlife"
@@ -867,12 +932,12 @@ if lat and lon:
                     # token window and retry instead of surfacing the error.
                     _crew_inputs = {
                         'target_fish': target_fish,
-                        'environment': f"{env_label} environment at {water_context} holding active targets. Your primary directive is to {selected_spawn}, optimize hot spots targeting areas to {selected_cover} under a setting of {selected_style}.",
+                        'environment': f"{env_label} environment at {water_context} holding active targets. RIGHT NOW: {datetime.now().strftime('%A %B %d %Y %I:%M %p')} local, {cloud_word.lower()} skies, air {current_air_temp:.0f}F, recent rain {recent_rain:.2f} in/12h. Base depth, lure action and color on this date, light and weather. REFERENCE PATTERN (use, do not contradict without reason): " + pattern_slice(target_fish, datetime.now().month, trend, current.get('wind_speed_10m'), current.get('cloud_cover'), current.get('is_day', 1), estimated_water_temp) + " Your primary directive is to {selected_spawn}, optimize hot spots targeting areas to {selected_cover} under a setting of {selected_style}.",
                         'current_state': detected_state,
                         'water_temp': f"{estimated_water_temp:.1f}°F",
-                        'barometric_pressure': trend,
+                        'barometric_pressure': f"{current.get('surface_pressure', 1013.25):.1f} hPa ({(current.get('surface_pressure', 1013.25) or 1013.25) * 0.02953:.2f} inHg), {trend.lower()} ({diff:+.1f} hPa in 3h)",
                         'cloud_cover': cloud_word,
-                        'wind_speed': f"{current['wind_speed_10m']} mph",
+                        'wind_speed': f"{current['wind_speed_10m']:.0f} mph from {current.get('wind_direction_10m', '?')} degrees, gusts {current.get('wind_gusts_10m', current['wind_speed_10m']):.0f} mph",
                         'water_clarity': selected_clarity,
                     }
                     # Shared cache first: a recent plan for the same inputs
@@ -931,11 +996,32 @@ if lat and lon:
         # TAB 2: WEATHER & STATS
         with tab_telemetry:
             st.caption(f"🗺️ Fixed Anchor: {lat:.4f}, {lon:.4f} | Target Context: {active_water_body}")
+            _sp_list, _sp_src = species_near(round(float(lat), 2), round(float(lon), 2), detected_state)
+            if _sp_list:
+                st.markdown("### 🐟 Likely Species Near Here")
+                st.write(" · ".join(f"{n}" + (f" ({c} records)" if c else "") for n, c in _sp_list))
+                st.caption(f"Source: {_sp_src}. Check the pamphlet for seasons/limits before targeting.")
+            _compass = ["N","NE","E","SE","S","SW","W","NW"]
+            _wdir = current.get('wind_direction_10m')
+            _wdir_txt = _compass[int((_wdir + 22.5) // 45) % 8] if _wdir is not None else "?"
+            _press_hpa = current.get('surface_pressure') or 1013.25
             w_col1, w_col2, w_col3, w_col4 = st.columns(4)
-            w_col1.metric("🌡️ Water Temp", f"{estimated_water_temp:.1f}°F")
+            w_col1.metric("🌡️ Water Temp (est.)", f"{estimated_water_temp:.1f}°F")
             w_col2.metric("🌤️ Air Temp", f"{current_air_temp:.1f}°F")
-            w_col3.metric("💨 Wind", f"{current['wind_speed_10m']} mph")
-            w_col4.metric("☁️ Sky", cloud_word)
+            w_col3.metric("💨 Wind", f"{current['wind_speed_10m']:.0f} mph {_wdir_txt}", f"gusts {current.get('wind_gusts_10m', current['wind_speed_10m']):.0f} mph")
+            w_col4.metric("☁️ Sky", cloud_word, f"{current.get('cloud_cover', '?')}% cloud")
+            w2_col1, w2_col2, w2_col3, w2_col4 = st.columns(4)
+            w2_col1.metric("🧭 Barometer", f"{_press_hpa * 0.02953:.2f} inHg", f"{trend} ({diff:+.1f} hPa/3h)")
+            w2_col2.metric("🌧️ Rain (12h)", f"{recent_rain:.2f} in")
+            _daily = (weather or {}).get('daily', {}) if isinstance(weather, dict) else {}
+            _sun = ""
+            try:
+                _sun = f"☀️ {str(_daily['sunrise'][3])[-5:]} · 🌙 {str(_daily['sunset'][3])[-5:]}"
+            except Exception:
+                _sun = "Daylight" if current.get('is_day', 1) else "Dark"
+            w2_col3.metric("💡 Light", "Daylight" if current.get('is_day', 1) else "Dark", _sun)
+            w2_col4.metric("📅 Date/Time", datetime.now().strftime("%b %d"), datetime.now().strftime("%I:%M %p"))
+            st.caption(f"Weather source: {(weather or {}).get('_source', 'fallback estimate') if isinstance(weather, dict) else 'fallback estimate'} · pressure {_press_hpa:.1f} hPa")
             
             st.markdown("---")
             st.markdown("### 🌊 Real-Time Water Gauges")
@@ -949,7 +1035,8 @@ if lat and lon:
 
         # TAB 3: MAPS (GOOGLE HYBRID SATELLITE ENGINE & IN-APP SQLITE LOGGING)
         with tab_maps:
-            st.markdown(f"### 🛰️ Interactive Structural Grid: {active_water_body}")
+            st.markdown(f"### 🗺️ Topographic Map: {active_water_body}")
+            st.caption("USGS Topo by default — switch to Imagery/OpenTopoMap in the layer control (top right).")
             st.caption("💡 **Tip:** Tap anywhere on the map below to capture the spot and log a new catch!")
             st.caption("🔒 **Your catch log is private to you.** It is keyed to a personal code in this page's address bar -- bookmark the page to keep your log on this device, and don't share the link.")
             
@@ -966,15 +1053,15 @@ if lat and lon:
             m = folium.Map(
                 location=st.session_state.map_view["center"], 
                 zoom_start=st.session_state.map_view["zoom"],
-                tiles="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
+                tiles="https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}",
                 attr="USGS The National Map",
-                name="USGS Imagery"
+                name="USGS Topo (National Map)"
             )
 
             folium.TileLayer(
-                tiles="https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}",
+                tiles="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
                 attr="USGS The National Map",
-                name="USGS Topo (National Map)",
+                name="USGS Imagery",
                 overlay=False,
                 control=True,
                 max_zoom=16

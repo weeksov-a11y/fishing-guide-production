@@ -1,6 +1,6 @@
 analyze_weather_task:
   description: >
-    Review the current weather, wind, and atmospheric trends for {target_fish} in a {environment} context.
+    Review the RIGHT NOW conditions in {environment}: date/time, light, barometric pressure {barometric_pressure}, wind {wind_speed}, sky {cloud_cover}, water temp {water_temp}, clarity {water_clarity}. State where {target_fish} hold (depth range and structure) and how active they are, tied to pressure trend, wind, and light.
   expected_output: >
     A concise summary of how these specific conditions will impact the target species' activity level and depth placement.
 
@@ -24,4 +24,4 @@ prescribe_lures_task:
     [Include the compliance officer's specific location confirmation or recommendations, followed by the legal rules, hook requirements, bait bans, and daily catch limits for those exact spots].
     
     ### 🎣 Tactical Strategy Plan
-    [Provide exactly 3 highly specific configurations, including Lure type, Color Palette, Rigging, Target Depth, and Presentation Tips matching these conditions].
+    [Exactly 3 setups. Each MUST list: Lure/Bait, Color, Rigging, Target Depth (ft), Action/Presentation (speed, cadence, pauses), and Why it matches today's pressure/wind/light/date. End with a one-line first-cast recommendation: depth + lure + action].
