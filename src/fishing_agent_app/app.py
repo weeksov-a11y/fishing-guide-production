@@ -248,33 +248,49 @@ def scout_real_water_bodies(lat, lon, saltwater=False, radius_m=60000):
     geography must come from geographic data, ranked by distance."""
     if saltwater:
         _q = f'''[out:json][timeout:25];(node["leisure"~"fishing|marina"]["name"](around:{radius_m},{lat},{lon});way["leisure"~"fishing|marina"]["name"](around:{radius_m},{lat},{lon});way["man_made"="pier"]["name"](around:{radius_m},{lat},{lon});way["natural"="bay"]["name"](around:{radius_m},{lat},{lon}););out center tags 200;'''
+        _queries = [_q]
     else:
-        _q = f'''[out:json][timeout:25];(way["natural"="water"]["name"](around:{radius_m},{lat},{lon});relation["natural"="water"]["name"](around:{radius_m},{lat},{lon});way["waterway"~"river|stream"]["name"](around:{radius_m},{lat},{lon}););out center tags 300;'''
+        # Separate queries: one capped union lets creeks crowd out big
+        # lakes/rivers (Austin lost Colorado River, Munich lost Isar).
+        _queries = [
+            f'''[out:json][timeout:25];(way["natural"="water"]["water"~"lake|reservoir"]["name"](around:{radius_m},{lat},{lon});relation["natural"="water"]["water"~"lake|reservoir"]["name"](around:{radius_m},{lat},{lon}););out center tags 300;''',
+            f'''[out:json][timeout:25];(way["waterway"="river"]["name"](around:{radius_m},{lat},{lon});relation["waterway"="river"]["name"](around:{radius_m},{lat},{lon}););out center tags 300;''',
+            f'''[out:json][timeout:25];(way["natural"="water"]["name"](around:25000,{lat},{lon});way["waterway"="stream"]["name"](around:25000,{lat},{lon}););out center tags 200;''',
+        ]
     for _ep in ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"):
         try:
-            _r = requests.post(_ep, data={"data": _q}, timeout=30, headers={"User-Agent": "fishing-guide-production/1.0"})
-            if _r.status_code != 200:
+            _elements = []
+            for _q in _queries:
+                _r = requests.post(_ep, data={"data": _q}, timeout=30, headers={"User-Agent": "fishing-guide-production/1.0"})
+                if _r.status_code == 200:
+                    _elements += _r.json().get("elements", [])
+            if not _elements:
                 continue
-            _seen, _out = set(), []
-            for _e in _r.json().get("elements", []):
+            _seen, _out = {}, []
+            for _e in _elements:
                 _tags = _e.get("tags", {}) or {}
                 _name = (_tags.get("name") or "").strip()
                 _c = _e.get("center") or {"lat": _e.get("lat"), "lon": _e.get("lon")}
                 if not _name or _c.get("lat") is None:
                     continue
                 _low = _name.lower()
-                if any(_b in _low for _b in ("holding pond", "retention", "detention", "wastewater", "sewage", "stormwater")):
+                if any(_b in _low for _b in ("holding pond", "retention", "detention", "wastewater", "sewage", "stormwater", "fountain", "water quality", "drying basin")) or re.match(r"pond [0-9]", _low):
                     continue
-                if _low in _seen:
-                    continue
-                _seen.add(_low)
                 _dist = haversine_miles(lat, lon, float(_c["lat"]), float(_c["lon"]))
+                if _low in _seen and _seen[_low] <= _dist:
+                    continue
+                _seen[_low] = _dist
                 _kind = _tags.get("water") or _tags.get("waterway") or _tags.get("leisure") or _tags.get("natural") or "water"
-                _bonus = 0 if _kind in ("lake", "reservoir", "river") else 1.5 if _kind in ("pond", "stream") else 0.5
+                _small = _kind in ("stream", "pond") or any(w in _low for w in (" creek", "bach", " slough", " branch", " pond"))
+                _bonus = 8.0 if _small else 0 if _kind in ("lake", "reservoir", "river") else 2.0
                 _out.append((_dist + _bonus, _dist, _name, _kind))
             _out.sort()
-            if _out:
-                return [(n, round(d, 1), k) for _, d, n, k in _out[:8]]
+            _uniq, _names = [], set()
+            for _row in _out:
+                if _row[2].lower() not in _names:
+                    _names.add(_row[2].lower()); _uniq.append(_row)
+            if _uniq:
+                return [(n, round(d, 1), k) for _, d, n, k in _uniq[:8]]
         except Exception:
             continue
     return []
