@@ -618,6 +618,7 @@ if st.session_state.prev_routing_mode != routing_mode:
 
 lat, lon, location_name, base_anchor_city = None, None, "", ""
 detected_state = ""
+detected_country = ""
 region_label = ""
 
 if routing_mode == "🛰️ Use My Live GPS Coordinates":
@@ -633,6 +634,7 @@ if routing_mode == "🛰️ Use My Live GPS Coordinates":
         state = geo_info['state']
         
         detected_state = state
+        detected_country = geo_info.get('country', '')
         region_label = ", ".join(x for x in [state, geo_info.get('country', '')] if x) or city
         location_name = f"{city}, {state}" if state else city
         base_anchor_city = location_name
@@ -671,6 +673,7 @@ elif routing_mode == "📍 Enter a Location / City / Water Body":
             base_anchor_city = _display
             st.session_state.active_water_body = _q
             detected_state = _addr.get("state") or ""
+            detected_country = _addr.get("country", "")
             region_label = ", ".join(x for x in [detected_state, _addr.get("country", "")] if x) or _display.split(",")[0]
             st.success(f"🎯 Position Resolved: **{_display}** ({lat:.4f}, {lon:.4f})")
         else:
@@ -1118,7 +1121,20 @@ if lat and lon:
         with tab_maps:
             st.markdown(f"### 🗺️ Topographic Map: {active_water_body}")
 
-            st.caption("USGS Topo by default — switch to Imagery/OpenTopoMap in the layer control (top right).")
+            # Chart coverage is regional: USGS Topo is US-only and i-Boating
+            # HD depth exists only for selected waters in listed countries
+            # (US/Canada/UK-Ireland/Germany/Netherlands/Australia/NZ, parts of
+            # Europe, Brazil, Argentina, South Africa...). Kenya is not listed.
+            # Never promise a depth chart we cannot deliver.
+            _country_l = (detected_country or "").strip().lower()
+            _is_us = _country_l in ("united states", "united states of america", "usa", "us")
+            _iboating_countries = {"united states","united states of america","usa","canada","united kingdom","ireland","germany","deutschland","netherlands","nederland","australia","new zealand","norway","norge","finland","suomi","sweden","sverige","croatia","hrvatska","ukraine","spain","españa","brazil","brasil","argentina","cyprus","denmark","danmark","malta","south africa","seychelles","mauritius","malaysia"}
+            _iboating_ok = _country_l in _iboating_countries
+            if _is_us:
+                st.caption("USGS Topo by default — switch to Imagery/OpenTopoMap in the layer control (top right).")
+            else:
+                st.caption("OpenTopoMap by default here — USGS Topo covers the US only. Topographical and depth charts may not be available in your location; the layer control (top right) has OpenStreetMap too.")
+                st.info("ℹ️ Topographical / HD depth charts may not be available in your location. The map above uses free OpenTopoMap/OpenStreetMap data, which shows land contours and water, but not lake depth everywhere.")
             st.caption("💡 **Tip:** Tap anywhere on the map below to capture the spot and log a new catch!")
             st.caption("🔒 **Your catch log is private to you.** It is keyed to a personal code in this page's address bar -- bookmark the page to keep your log on this device, and don't share the link.")
             
@@ -1135,15 +1151,15 @@ if lat and lon:
             m = folium.Map(
                 location=st.session_state.map_view["center"], 
                 zoom_start=st.session_state.map_view["zoom"],
-                tiles="https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}",
-                attr="USGS The National Map",
-                name="USGS Topo (National Map)"
+                tiles=("https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/{z}/{y}/{x}" if _is_us else "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png"),
+                attr=("USGS The National Map" if _is_us else "Map data: © OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap (CC-BY-SA)"),
+                name=("USGS Topo (National Map)" if _is_us else "OpenTopoMap")
             )
 
             folium.TileLayer(
                 tiles="https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}",
                 attr="USGS The National Map",
-                name="USGS Imagery",
+                name="USGS Imagery (US only)",
                 overlay=False,
                 control=True,
                 max_zoom=16
@@ -1152,7 +1168,7 @@ if lat and lon:
             folium.TileLayer(
                 tiles="https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
                 attr="Map data: © OpenStreetMap contributors, SRTM | Map style: © OpenTopoMap (CC-BY-SA)",
-                name="OpenTopoMap",
+                name="OpenTopoMap (global topo)",
                 overlay=False,
                 control=True,
                 max_zoom=17
@@ -1232,9 +1248,15 @@ if lat and lon:
             
             with b_col1:
                 clean_lake_name = active_water_body.replace("Lake", "").strip()
-                url_encoded_title = urllib.parse.quote(f"{clean_lake_name} Fishing Chart")
-                universal_chart_url = f"https://fishing-app.gpsnauticalcharts.com/i-boating-fishing-web-app/fishing-marine-charts-navigation.html?title={url_encoded_title}&background=satellite&bmi=3#13.5/{lat:.4f}/{lon:.4f}"
-                st.link_button(f"🌊 Open {clean_lake_name} HD Depth Chart (i-Boating)", universal_chart_url, use_container_width=True, type="primary")
+                if _iboating_ok:
+                    url_encoded_title = urllib.parse.quote(f"{clean_lake_name} Fishing Chart")
+                    universal_chart_url = f"https://fishing-app.gpsnauticalcharts.com/i-boating-fishing-web-app/fishing-marine-charts-navigation.html?title={url_encoded_title}&background=satellite&bmi=3#13.5/{lat:.4f}/{lon:.4f}"
+                    st.link_button(f"🌊 Open {clean_lake_name} Depth Chart (i-Boating)", universal_chart_url, use_container_width=True, type="primary")
+                    st.caption("i-Boating covers this country, but HD depth is only charted for selected waters — this spot may show a basic chart instead.")
+                else:
+                    st.info(f"🌊 HD depth charts (i-Boating) aren't available for {detected_country or 'this location'} yet, so there's no depth-chart link to open here. Use the OpenTopoMap layer above for contours.")
+                    st.link_button("🗺️ Open this spot in OpenTopoMap (free)", f"https://opentopomap.org/#map=14/{lat:.4f}/{lon:.4f}", use_container_width=True, type="primary")
+                    st.link_button("🧭 Open this spot in OpenStreetMap (free)", f"https://www.openstreetmap.org/#map=14/{lat:.4f}/{lon:.4f}", use_container_width=True)
 
             with b_col2:
                 try:
