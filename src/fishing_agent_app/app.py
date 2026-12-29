@@ -70,9 +70,9 @@ os.environ["CREWAI_DISABLE_PROMPT_CACHING"] = "true"
 LLM = _import_with_retry("crewai").LLM
 FishingAgentApp = _import_with_retry("fishing_agent_app.crew").FishingAgentApp
 try:
-    from fishing_agent_app.patterns import pattern_slice, REGIONAL, GAME_FISH_WORDS, match_species
+    from fishing_agent_app.patterns import pattern_slice, REGIONAL, GAME_FISH_WORDS, match_species, rank_for_system
 except Exception:
-    from patterns import pattern_slice, REGIONAL, GAME_FISH_WORDS, match_species
+    from patterns import pattern_slice, REGIONAL, GAME_FISH_WORDS, match_species, rank_for_system
 
 # 🚀 Configured with Groq's active gpt-oss-20b model and token limits to prevent TPM rate limits
 production_llm = LLM(
@@ -327,7 +327,7 @@ def scout_real_water_bodies(lat, lon, saltwater=False, radius_m=60000):
     return []
 
 @st.cache_data(ttl=86400)
-def species_near(lat, lon, state="", saltwater=False):
+def species_near(lat, lon, state="", saltwater=False, system_type=""):
     """Likely game fish near coords from real occurrence records
     (iNaturalist species counts, free/no key), regional fallback.
     Presence in a specific lake is never claimed from area records."""
@@ -345,12 +345,17 @@ def species_near(lat, lon, state="", saltwater=False):
                 if _name and any(w in _nl for w in GAME_FISH_WORDS) and not (saltwater and _fw_only) and not (not saltwater and _sw_only):
                     _out.append((_name.title(), int(_res.get("count", 0))))
             if _out:
-                _out.sort(key=lambda t: any(w in t[0].lower() for w in ("carp", "mullet", "gudgeon")))
+                # Rivers vs Lakes must change the list: rank real area
+                # candidates by habitat fit (tilapia/crappie up for
+                # lakes, river catfish/trout up for rivers). This arg
+                # is in the cache key, so pills cannot go stale.
+                _out = rank_for_system(_out, system_type if not saltwater else "")
                 return _out[:10], "iNaturalist occurrence records within ~25 mi (area records, not proof for one lake)"
     except Exception:
         pass
     _reg = REGIONAL.get((state or "").strip().lower(), [])
-    return [(n.title(), 0) for n in _reg], "regional range fallback (occurrence lookup unavailable)"
+    _pairs = rank_for_system([(n.title(), 0) for n in _reg], system_type if not saltwater else "")
+    return _pairs, "regional range fallback (occurrence lookup unavailable)"
 
 # =====================================================================
 # 🗄️ DATABASE SYSTEM (SQLite Permanent Local Storage)
@@ -699,10 +704,12 @@ if input_state == "Washington":
 elif input_state == "Oregon":
     species_options = ["Rainbow Trout", "Largemouth Bass", "Smallmouth Bass", "Crappie", "Yellow Perch", "Spring Chinook"] if env_choice == "Freshwater" else ["Ocean Chinook", "Ocean Coho", "Rockfish", "Lingcod", "Pacific Halibut"]
 else:
-    _occ, _occ_src = species_near(round(float(lat), 2), round(float(lon), 2), input_state, saltwater=(env_choice != "Freshwater")) if lat and lon else ([], "")
+    _occ, _occ_src = species_near(round(float(lat), 2), round(float(lon), 2), input_state, saltwater=(env_choice != "Freshwater"), system_type=("rivers" if "Rivers" in fw_category else "lakes")) if lat and lon else ([], "")
     species_options = [n for n, c in _occ[:8]] or (["Local Freshwater Gamefish"] if env_choice == "Freshwater" else ["Coastal Gamefish"])
+if env_choice == "Freshwater" and input_state in ("Washington", "Oregon"):
+    species_options = [n for n, c in rank_for_system([(n, 0) for n in species_options], "rivers" if "Rivers" in fw_category else "lakes")]
 
-target_fish = st.pills("Choose target profile:", options=species_options, default=species_options[0] if species_options else "", label_visibility="collapsed", key=f"species_pills_{round(float(lat),2) if lat else 'none'}_{round(float(lon),2) if lon else 'none'}_{env_choice}")
+target_fish = st.pills("Choose target profile:", options=species_options, default=species_options[0] if species_options else "", label_visibility="collapsed", key=f"species_pills_{round(float(lat),2) if lat else 'none'}_{round(float(lon),2) if lon else 'none'}_{env_choice}_{fw_category}")
 
 # Switching environment invalidates the other environment's selections:
 # clear scouted spots, the active water body, and any stale strategy output.
@@ -877,7 +884,8 @@ if lat and lon:
             current = {'temperature_2m': 68.0, 'cloud_cover': 40, 'surface_pressure': 1013.25, 'wind_speed_10m': 6.0}
             trend, cloud_word, clarity_estimate = "Stable", "Partially Cloudy", "Clear Water Visibility"
             estimated_water_temp, current_air_temp = 64.0, 68.0
-            _local_dt = datetime.now()
+            _local_dt = datetime.now()
+
             diff = 0.0
             recent_rain = 0.0
         else:
@@ -1069,7 +1077,7 @@ if lat and lon:
         # TAB 2: WEATHER & STATS
         with tab_telemetry:
             st.caption(f"🗺️ Fixed Anchor: {lat:.4f}, {lon:.4f} | Target Context: {active_water_body}")
-            _sp_list, _sp_src = species_near(round(float(lat), 2), round(float(lon), 2), detected_state, saltwater=(env_choice != "Freshwater"))
+            _sp_list, _sp_src = species_near(round(float(lat), 2), round(float(lon), 2), detected_state, saltwater=(env_choice != "Freshwater"), system_type=("rivers" if "Rivers" in fw_category else "lakes"))
             if _sp_list:
                 st.markdown("### 🐟 Likely Species Near Here")
                 st.write(" · ".join(f"{n}" + (f" ({c} records)" if c else "") for n, c in _sp_list))
@@ -1108,7 +1116,8 @@ if lat and lon:
 
         # TAB 3: MAPS (GOOGLE HYBRID SATELLITE ENGINE & IN-APP SQLITE LOGGING)
         with tab_maps:
-            st.markdown(f"### 🗺️ Topographic Map: {active_water_body}")
+            st.markdown(f"### 🗺️ Topographic Map: {active_water_body}")
+
             st.caption("USGS Topo by default — switch to Imagery/OpenTopoMap in the layer control (top right).")
             st.caption("💡 **Tip:** Tap anywhere on the map below to capture the spot and log a new catch!")
             st.caption("🔒 **Your catch log is private to you.** It is keyed to a personal code in this page's address bar -- bookmark the page to keep your log on this device, and don't share the link.")

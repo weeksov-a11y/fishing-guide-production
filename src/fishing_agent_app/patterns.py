@@ -111,6 +111,45 @@ GAME_FISH_WORDS = ("bass", "trout", "salmon", "steelhead", "crappie", "perch", "
                    "tilapia", "carp", "barbel", "seabass", "seaperch", "whiting", "mullet")
 
 
+# Habitat leaning (lake_score, river_score), specific names first.
+# Occurrence records say what lives in the AREA; this ranks those real
+# candidates for the water type the user picked. -2 = wrong water type
+# (excluded when alternatives exist), 3 = classic for that water.
+HABITAT = [
+    (("stargazer", "mountain catfish", "barbel", "mahseer"), -2, 3),
+    (("kokanee",), 3, -2),
+    (("tilapia", "crappie"), 3, -1),
+    (("largemouth", "florida bass", "peacock bass", "bluegill", "sunfish"), 3, 0),
+    (("sharptooth",), 0, 3),
+    (("smallmouth", "trout", "steelhead", "sturgeon"), 1, 3),
+    (("salmon",), -1, 3),
+    (("catfish",), 1, 2),
+    (("perch", "pike", "muskie"), 2, 1),
+    (("walleye",), 2, 2),
+    (("bass",), 2, 1),
+    (("carp", "mullet", "gudgeon"), -1, -1),
+]
+
+def habitat_score(name, system_type):
+    """Lake/river leaning for a species name; system_type 'lakes'|'rivers'."""
+    n = (name or "").lower()
+    for words, lake, river in HABITAT:
+        if any(w in n for w in words):
+            return lake if system_type == "lakes" else river
+    return 1
+
+def rank_for_system(pairs, system_type):
+    """Rank (name, count) occurrence pairs for lakes vs rivers.
+    Habitat fit first, record count breaks ties. Wrong-water species
+    (-2) drop out only if something else remains -- honest lists,
+    never padded with fish the records do not support."""
+    if system_type not in ("lakes", "rivers") or not pairs:
+        return list(pairs)
+    scored = [(habitat_score(n, system_type), c, n) for n, c in pairs]
+    kept = [t for t in scored if t[0] > -2] or scored
+    kept.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [(n, c) for _, c, n in kept]
+
 def season_for_month(month, lat=None):
     if lat is not None and lat < 0:
         month = ((month + 5) % 12) + 1  # southern hemisphere seasons flip
