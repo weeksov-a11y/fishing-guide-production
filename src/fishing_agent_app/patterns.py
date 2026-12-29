@@ -105,10 +105,15 @@ REGIONAL = {
 
 GAME_FISH_WORDS = ("bass", "trout", "salmon", "steelhead", "crappie", "perch", "walleye", "catfish",
                    "pike", "muskie", "kokanee", "lingcod", "rockfish", "halibut", "surfperch",
-                   "bluegill", "sunfish", "sturgeon", "cod", "flounder")
+                   "bluegill", "sunfish", "sturgeon", "cod", "flounder", "snook", "tarpon",
+                   "snapper", "grouper", "mackerel", "tuna", "mahi", "cobia", "redfish", "drum",
+                   "sheepshead", "bream", "flathead", "trevally", "kingfish", "barramundi",
+                   "tilapia", "carp", "barbel", "seabass", "seaperch", "whiting", "mullet")
 
 
-def season_for_month(month):
+def season_for_month(month, lat=None):
+    if lat is not None and lat < 0:
+        month = ((month + 5) % 12) + 1  # southern hemisphere seasons flip
     return "winter" if month in (12, 1, 2) else "spring" if month in (3, 4, 5) else "summer" if month in (6, 7, 8) else "fall"
 
 
@@ -124,10 +129,10 @@ def match_species(name):
     return None
 
 
-def pattern_slice(species_name, month, pressure_trend, wind_mph, cloud_pct, is_day, water_temp_f):
+def pattern_slice(species_name, month, pressure_trend, wind_mph, cloud_pct, is_day, water_temp_f, lat=None):
     """Deterministic relevant slice; returns compact text for the prompt."""
     key = match_species(species_name)
-    season = season_for_month(month)
+    season = season_for_month(month, lat)
     lines = [f"Season: {season}."]
     if key:
         sp = SPECIES[key]

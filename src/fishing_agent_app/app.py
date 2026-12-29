@@ -194,7 +194,7 @@ def fetch_cached_weather(lat, lon):
     # Cloud shares egress IPs, so a 429 there must not blank the weather:
     # fall back to MET Norway (free, no key) normalized to the same shape.
     try:
-        url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,cloud_cover,surface_pressure,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day&hourly=surface_pressure,precipitation,temperature_2m&daily=sunrise,sunset&past_days=3&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto"
+        url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,cloud_cover,surface_pressure,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day&hourly=surface_pressure,pressure_msl,precipitation,temperature_2m&daily=sunrise,sunset&past_days=3&temperature_unit=fahrenheit&wind_speed_unit=mph&timezone=auto"
         _r = requests.get(url, timeout=6)
         if _r.status_code == 200:
             _d = _r.json()
@@ -274,7 +274,7 @@ def scout_real_water_bodies(lat, lon, saltwater=False, radius_m=60000):
                 if not _name or _c.get("lat") is None:
                     continue
                 _low = _name.lower()
-                if any(_b in _low for _b in ("holding pond", "retention", "detention", "wastewater", "sewage", "stormwater", "fountain", "water quality", "drying basin")) or re.match(r"pond [0-9]", _low):
+                if any(_b in _low for _b in ("holding pond", "retention", "detention", "wastewater", "sewage", "stormwater", "fountain", "water quality", "drying basin", "observation deck", "cruise terminal", "reflecting pool", "pool of reflection", "swimming", " baths")) or (_tags.get("water") or "") in ("reflecting_pool", "swimming_pool", "swimming_area") or re.match(r"pond [0-9]", _low):
                     continue
                 _dist = haversine_miles(lat, lon, float(_c["lat"]), float(_c["lon"]))
                 if _low in _seen and _seen[_low] <= _dist:
@@ -296,21 +296,25 @@ def scout_real_water_bodies(lat, lon, saltwater=False, radius_m=60000):
     return []
 
 @st.cache_data(ttl=86400)
-def species_near(lat, lon, state=""):
+def species_near(lat, lon, state="", saltwater=False):
     """Likely game fish near coords from real occurrence records
     (iNaturalist species counts, free/no key), regional fallback.
     Presence in a specific lake is never claimed from area records."""
     try:
         _r = requests.get("https://api.inaturalist.org/v1/observations/species_counts",
-            params={"lat": lat, "lng": lon, "radius": 40, "taxon_id": 47178, "per_page": 60},
+            params={"lat": lat, "lng": lon, "radius": 40, "taxon_id": 47178, "per_page": 100},
             headers={"User-Agent": "fishing-guide-production/1.0"}, timeout=10)
         if _r.status_code == 200:
             _out = []
             for _res in _r.json().get("results", []):
                 _name = ((_res.get("taxon") or {}).get("preferred_common_name") or "").strip()
-                if _name and any(w in _name.lower() for w in GAME_FISH_WORDS):
+                _nl = _name.lower()
+                _fw_only = any(w in _nl for w in ("peacock bass", "florida bass", "largemouth", "smallmouth", "bluegill", "sunfish", "crappie", "walking catfish", "sailfin catfish", "tilapia", "carp"))
+                _sw_only = any(w in _nl for w in ("seabass", "seaperch", "snook", "tarpon", "snapper", "grouper", "mackerel", "flathead", "trevally", "kingfish", "bream", "whiting", "mullet"))
+                if _name and any(w in _nl for w in GAME_FISH_WORDS) and not (saltwater and _fw_only) and not (not saltwater and _sw_only):
                     _out.append((_name.title(), int(_res.get("count", 0))))
             if _out:
+                _out.sort(key=lambda t: any(w in t[0].lower() for w in ("carp", "mullet", "gudgeon")))
                 return _out[:10], "iNaturalist occurrence records within ~25 mi (area records, not proof for one lake)"
     except Exception:
         pass
@@ -648,7 +652,8 @@ if input_state == "Washington":
 elif input_state == "Oregon":
     species_options = ["Rainbow Trout", "Largemouth Bass", "Smallmouth Bass", "Crappie", "Yellow Perch", "Spring Chinook"] if env_choice == "Freshwater" else ["Ocean Chinook", "Ocean Coho", "Rockfish", "Lingcod", "Pacific Halibut"]
 else:
-    species_options = ["Largemouth Bass", "Smallmouth Bass", "Rainbow Trout", "Crappie", "Panfish/Bluegill", "Catfish"] if env_choice == "Freshwater" else ["Coastal Gamefish", "Inshore Sea Trout", "Striper", "Flounder"]
+    _occ, _occ_src = species_near(round(float(lat), 2), round(float(lon), 2), input_state, saltwater=(env_choice != "Freshwater")) if lat and lon else ([], "")
+    species_options = [n for n, c in _occ[:8]] or (["Local Freshwater Gamefish"] if env_choice == "Freshwater" else ["Coastal Gamefish"])
 
 target_fish = st.pills("Choose target profile:", options=species_options, default=species_options[0] if species_options else "", label_visibility="collapsed", key=f"species_pills_{input_state}_{env_choice}")
 
@@ -824,7 +829,8 @@ if lat and lon:
         if not weather or 'current' not in weather:
             current = {'temperature_2m': 68.0, 'cloud_cover': 40, 'surface_pressure': 1013.25, 'wind_speed_10m': 6.0}
             trend, cloud_word, clarity_estimate = "Stable", "Partially Cloudy", "Clear Water Visibility"
-            estimated_water_temp, current_air_temp = 64.0, 68.0
+            estimated_water_temp, current_air_temp = 64.0, 68.0
+            _local_dt = datetime.now()
             diff = 0.0
             recent_rain = 0.0
         else:
@@ -840,14 +846,14 @@ if lat and lon:
                 for _t in _htimes:
                     _dt = datetime.fromisoformat(str(_t).replace("Z", "+00:00"))
                     if _dt.tzinfo is None:
-                        _dt = _dt.replace(tzinfo=timezone.utc)
+                        _dt = (_dt - timedelta(seconds=weather.get('utc_offset_seconds', 0) or 0)).replace(tzinfo=timezone.utc)  # Open-Meteo local naive times
                     _parsed.append(_dt)
                 if _parsed:
                     _now_i = min(range(len(_parsed)), key=lambda i: abs((_parsed[i] - _now_dt).total_seconds()))
             except Exception:
                 pass
-            _press = weather.get('hourly', {}).get('surface_pressure', [])
-            _p_now = current.get('surface_pressure') or (_press[_now_i] if _press else 1013.25)
+            _press = weather.get('hourly', {}).get('pressure_msl') or weather.get('hourly', {}).get('surface_pressure', [])
+            _p_now = current.get('pressure_msl') or current.get('surface_pressure') or (_press[_now_i] if _press else 1013.25)
             _p_3h = _press[max(0, _now_i - 3)] if _press else _p_now
             diff = (_p_now or 1013.25) - (_p_3h or _p_now or 1013.25)
             trend = "Rising rapidly" if diff > 1.5 else "Rising slowly" if diff > 0.4 else "Falling rapidly" if diff < -1.5 else "Falling slowly" if diff < -0.4 else "Stable"
@@ -858,6 +864,10 @@ if lat and lon:
             _temps = [v for v in weather.get('hourly', {}).get('temperature_2m', [])[max(0, _now_i - 71):_now_i + 1] if v is not None]
             estimated_water_temp = (0.7 * (sum(_temps) / len(_temps)) + 0.3 * current['temperature_2m']) if _temps else current['temperature_2m']
             current_air_temp = current['temperature_2m']
+            try:
+                _local_dt = datetime.fromisoformat(str(current.get('time')).replace('Z', '+00:00')).replace(tzinfo=None)
+            except Exception:
+                _local_dt = datetime.now()
 
         agency_name = "TPWD" if detected_state == "Texas" else "ODFW" if detected_state == "Oregon" else "PFBC" if detected_state == "Pennsylvania" else "WDFW" if detected_state == "Washington" else f"{detected_state} Wildlife"
         live_gauge_data = "Station data unavailable for static land locations."
@@ -937,7 +947,7 @@ if lat and lon:
                 with st.spinner("🤖 Formulating tactical operations..."):
                     selected_clarity = "dynamically determine water clarity based on recent rain/wind telemetry" if water_clarity == "🤖 Let AI Agents Decide" else water_clarity
                     selected_cover = "predict high-probability structure zones for this water body type" if cover_type == "🤖 Let AI Agents Decide" else f"focus around {cover_type}"
-                    selected_spawn = f"automatically calculate the exact biological lifecycle phase for {target_fish} using the current month ({datetime.now().strftime('%B')}), location climate, and water temperature vectors" if spawn_phase == "🤖 Let AI Agents Decide" else f"utilize the {spawn_phase} lifecycle framework"
+                    selected_spawn = f"automatically calculate the exact biological lifecycle phase for {target_fish} using the current month ({_local_dt.strftime('%B')}), location climate, and water temperature vectors" if spawn_phase == "🤖 Let AI Agents Decide" else f"utilize the {spawn_phase} lifecycle framework"
                     selected_style = "provide general tactical approaches for both shore and watercraft setups" if fishing_style == "🤖 Let AI Agents Decide" else f"tailored for a {fishing_style} approach pattern"
 
                     water_context = f"the area or water body named {active_water_body} in {detected_state}."
@@ -948,10 +958,10 @@ if lat and lon:
                     # token window and retry instead of surfacing the error.
                     _crew_inputs = {
                         'target_fish': target_fish,
-                        'environment': f"{env_label} environment at {water_context} holding active targets. RIGHT NOW: {datetime.now().strftime('%A %B %d %Y %I:%M %p')} local, {cloud_word.lower()} skies, air {current_air_temp:.0f}F, recent rain {recent_rain:.2f} in/12h. Base depth, lure action and color on this date, light and weather. REFERENCE PATTERN (use, do not contradict without reason): " + pattern_slice(target_fish, datetime.now().month, trend, current.get('wind_speed_10m'), current.get('cloud_cover'), current.get('is_day', 1), estimated_water_temp) + " Your primary directive is to {selected_spawn}, optimize hot spots targeting areas to {selected_cover} under a setting of {selected_style}.",
+                        'environment': f"{env_label} environment at {water_context} holding active targets. RIGHT NOW: {_local_dt.strftime('%A %B %d %Y %I:%M %p')} local, {cloud_word.lower()} skies, air {current_air_temp:.0f}F, recent rain {recent_rain:.2f} in/12h. Base depth, lure action and color on this date, light and weather. REFERENCE PATTERN (use, do not contradict without reason): " + pattern_slice(target_fish, _local_dt.month, trend, current.get('wind_speed_10m'), current.get('cloud_cover'), current.get('is_day', 1), estimated_water_temp, lat=lat) + " Your primary directive is to {selected_spawn}, optimize hot spots targeting areas to {selected_cover} under a setting of {selected_style}.",
                         'current_state': detected_state,
                         'water_temp': f"{estimated_water_temp:.1f}°F",
-                        'barometric_pressure': f"{current.get('surface_pressure', 1013.25):.1f} hPa ({(current.get('surface_pressure', 1013.25) or 1013.25) * 0.02953:.2f} inHg), {trend.lower()} ({diff:+.1f} hPa in 3h)",
+                        'barometric_pressure': f"{(current.get('pressure_msl') or current.get('surface_pressure') or 1013.25):.1f} hPa sea-level ({(current.get('pressure_msl') or current.get('surface_pressure') or 1013.25) * 0.02953:.2f} inHg), {trend.lower()} ({diff:+.1f} hPa in 3h)",
                         'cloud_cover': cloud_word,
                         'wind_speed': f"{current['wind_speed_10m']:.0f} mph from {current.get('wind_direction_10m', '?')} degrees, gusts {current.get('wind_gusts_10m', current['wind_speed_10m']):.0f} mph",
                         'water_clarity': selected_clarity,
@@ -1012,7 +1022,7 @@ if lat and lon:
         # TAB 2: WEATHER & STATS
         with tab_telemetry:
             st.caption(f"🗺️ Fixed Anchor: {lat:.4f}, {lon:.4f} | Target Context: {active_water_body}")
-            _sp_list, _sp_src = species_near(round(float(lat), 2), round(float(lon), 2), detected_state)
+            _sp_list, _sp_src = species_near(round(float(lat), 2), round(float(lon), 2), detected_state, saltwater=(env_choice != "Freshwater"))
             if _sp_list:
                 st.markdown("### 🐟 Likely Species Near Here")
                 st.write(" · ".join(f"{n}" + (f" ({c} records)" if c else "") for n, c in _sp_list))
@@ -1020,7 +1030,7 @@ if lat and lon:
             _compass = ["N","NE","E","SE","S","SW","W","NW"]
             _wdir = current.get('wind_direction_10m')
             _wdir_txt = _compass[int((_wdir + 22.5) // 45) % 8] if _wdir is not None else "?"
-            _press_hpa = current.get('surface_pressure') or 1013.25
+            _press_hpa = current.get('pressure_msl') or current.get('surface_pressure') or 1013.25  # sea-level: surface pressure at altitude (Denver/Nairobi) is not a fishing barometer
             w_col1, w_col2, w_col3, w_col4 = st.columns(4)
             w_col1.metric("🌡️ Water Temp (est.)", f"{estimated_water_temp:.1f}°F")
             w_col2.metric("🌤️ Air Temp", f"{current_air_temp:.1f}°F")
@@ -1036,7 +1046,7 @@ if lat and lon:
             except Exception:
                 _sun = "Daylight" if current.get('is_day', 1) else "Dark"
             w2_col3.metric("💡 Light", "Daylight" if current.get('is_day', 1) else "Dark", _sun)
-            w2_col4.metric("📅 Date/Time", datetime.now().strftime("%b %d"), datetime.now().strftime("%I:%M %p"))
+            w2_col4.metric("📅 Date/Time", _local_dt.strftime("%b %d"), _local_dt.strftime("%I:%M %p"))
             st.caption(f"Weather source: {(weather or {}).get('_source', 'fallback estimate') if isinstance(weather, dict) else 'fallback estimate'} · pressure {_press_hpa:.1f} hPa")
             
             st.markdown("---")
