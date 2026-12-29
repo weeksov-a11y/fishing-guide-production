@@ -102,7 +102,9 @@ def get_coordinates_from_osm(search_query, lat=None, lon=None, limit=5):
     try:
         params = {
             "q": search_query,
-            "countrycodes": "us,ca,mx",
+            # No countrycodes restriction: this is a global app. Restricting
+            # to us,ca,mx made "Nairobi" match a Busch Gardens tram stop in
+            # Tampa, Florida instead of Nairobi, Kenya.
             "format": "json",
             "limit": limit,
             "addressdetails": 1,
@@ -126,10 +128,10 @@ def get_address_from_gps(lat, lon):
         
         city = address.get('city', address.get('town', address.get('suburb', address.get('county', address.get('village', 'Local Area')))))
         state = address.get('state', address.get('state_district', address.get('region', '')))
-        
-        return {'city': city, 'state': state}
+        country = address.get('country', '')
+        return {'city': city, 'state': state, 'country': country}
     except Exception:
-        return {'city': 'Local Area', 'state': ''}
+        return {'city': 'Local Area', 'state': '', 'country': ''}
 
 def haversine_miles(lat1, lon1, lat2, lon2):
     # Great-circle distance in miles.
@@ -164,6 +166,35 @@ def pick_best_osm_result(results, anchor_lat, anchor_lon, state):
         return None
     scored.sort(key=lambda t: (t[0], t[1]))
     return scored[0][2]
+
+def rank_manual_location(results, query):
+    # A typed place name must resolve to the place, not a same-named tram
+    # stop, park, or business. Prefer settlements/administrative areas and
+    # real water bodies; penalize minor POIs. Nominatim importance breaks ties.
+    if not results:
+        return None
+    q = (query or "").strip().lower()
+    def score(res):
+        cls = (res.get("class") or "").lower()
+        typ = (res.get("type") or "").lower()
+        name = (res.get("name") or "").strip().lower()
+        try:
+            importance = float(res.get("importance") or 0)
+        except (TypeError, ValueError):
+            importance = 0.0
+        pts = importance * 10
+        if name and (name == q or q.startswith(name + ",")):
+            pts += 2  # small: must not let Munich, ND beat München on spelling alone
+        if cls in ("place", "boundary") and typ in ("city", "town", "village", "municipality", "county", "state", "country", "administrative", "suburb", "hamlet"):
+            pts += 50
+        elif cls == "natural" and typ in ("water", "lake", "river", "bay", "strait", "reservoir"):
+            pts += 40
+        elif cls == "waterway":
+            pts += 35
+        elif cls in ("leisure", "tourism", "amenity", "railway", "building", "shop", "highway"):
+            pts -= 50
+        return pts
+    return max(results, key=score)
 
 def resolve_lake_location(query_body, anchor_lat, anchor_lon, state, quiet=False, max_miles=60):
     # Resolve a lake name to (lat, lon) near the anchor.
@@ -582,6 +613,7 @@ if st.session_state.prev_routing_mode != routing_mode:
 
 lat, lon, location_name, base_anchor_city = None, None, "", ""
 detected_state = ""
+region_label = ""
 
 if routing_mode == "🛰️ Use My Live GPS Coordinates":
     st.markdown("### 🛰️ Mobile Satellite Link")
@@ -595,7 +627,8 @@ if routing_mode == "🛰️ Use My Live GPS Coordinates":
         city = geo_info['city']
         state = geo_info['state']
         
-        detected_state = state if state else "Local Region"
+        detected_state = state
+        region_label = ", ".join(x for x in [state, geo_info.get('country', '')] if x) or city
         location_name = f"{city}, {state}" if state else city
         base_anchor_city = location_name
         
@@ -609,20 +642,34 @@ if routing_mode == "🛰️ Use My Live GPS Coordinates":
 
 elif routing_mode == "📍 Enter a Location / City / Water Body":
     user_location = st.text_input("📍 Type a City, State, ZIP, or specific Water Body:", value="")
-    
-    if user_location.strip():
-        base_anchor_city = user_location.strip()
-        
-        osm_res = get_coordinates_from_osm(user_location.strip())
-        if osm_res:
-            lat = float(osm_res[0]["lat"])
-            lon = float(osm_res[0]["lon"])
-            location_name = user_location.strip()
-            st.session_state.active_water_body = user_location.strip()
-            
-            geo_info = get_address_from_gps(lat, lon)
-            detected_state = geo_info['state'] if geo_info['state'] else "Local Region"
-            st.success(f"🎯 Position Resolved: **{location_name}** ({lat:.4f}, {lon:.4f})")
+    _q = user_location.strip()
+    # Changing the typed place invalidates everything from the old place:
+    # scouted spots, active water body, and any generated strategy.
+    if st.session_state.get("prev_manual_query") != _q:
+        st.session_state.prev_manual_query = _q
+        st.session_state.scouted_lakes_options = []
+        st.session_state.active_water_body = ""
+        st.session_state.pop("current_raw_output", None)
+        st.session_state.pop("scouted_lake_select", None)
+    if _q:
+        base_anchor_city = _q
+        osm_res = get_coordinates_from_osm(_q, limit=8)
+        best = rank_manual_location(osm_res, _q)
+        if best:
+            lat = float(best["lat"])
+            lon = float(best["lon"])
+            _addr = best.get("address") or {}
+            _display = best.get("display_name") or _q
+            # Show what it actually resolved to, never just echo the typing:
+            # a wrong match must be visible, not silently catalogued.
+            location_name = _display
+            base_anchor_city = _display
+            st.session_state.active_water_body = _q
+            detected_state = _addr.get("state") or ""
+            region_label = ", ".join(x for x in [detected_state, _addr.get("country", "")] if x) or _display.split(",")[0]
+            st.success(f"🎯 Position Resolved: **{_display}** ({lat:.4f}, {lon:.4f})")
+        else:
+            st.error(f"📍 Could not find '{_q}' on the map. Check the spelling or add a state/country (e.g. 'Nairobi, Kenya'). No location is set, so no species catalog is shown.")
 
 input_state = detected_state
 
@@ -645,7 +692,7 @@ with config_col2:
         fw_category = "🏡 Lakes"
 
 st.markdown("---")
-st.markdown(f"### 🎣 4. Select Target Species ({input_state} Catalog)")
+st.markdown(f"### 🎣 4. Select Target Species ({region_label} Catalog)" if region_label else "### 🎣 4. Select Target Species")
 
 if input_state == "Washington":
     species_options = ["Crappie", "Rainbow Trout", "Largemouth Bass", "Smallmouth Bass", "Yellow Perch", "King Salmon (Chinook)", "Silver Salmon (Coho)", "Cutthroat Trout", "Walleye"] if env_choice == "Freshwater" else ["Resident Coho Salmon", "Blackmouth (Chinook)", "Puget Sound Surfperch", "Flounder", "Lingcod", "Halibut"]
@@ -655,7 +702,7 @@ else:
     _occ, _occ_src = species_near(round(float(lat), 2), round(float(lon), 2), input_state, saltwater=(env_choice != "Freshwater")) if lat and lon else ([], "")
     species_options = [n for n, c in _occ[:8]] or (["Local Freshwater Gamefish"] if env_choice == "Freshwater" else ["Coastal Gamefish"])
 
-target_fish = st.pills("Choose target profile:", options=species_options, default=species_options[0] if species_options else "", label_visibility="collapsed", key=f"species_pills_{input_state}_{env_choice}")
+target_fish = st.pills("Choose target profile:", options=species_options, default=species_options[0] if species_options else "", label_visibility="collapsed", key=f"species_pills_{round(float(lat),2) if lat else 'none'}_{round(float(lon),2) if lon else 'none'}_{env_choice}")
 
 # Switching environment invalidates the other environment's selections:
 # clear scouted spots, the active water body, and any stale strategy output.
